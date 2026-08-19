@@ -1,0 +1,19 @@
+# 构建产物 / 历史版本(DMG 走 Releases 附件)
+dist/
+*.dmg
+*.app
+
+# 构建临时
+build/
+DerivedData/
+*.xcuserstate
+
+# macOS 系统文件
+.DS_Store
+.AppleDouble
+
+# 编译产物
+*.o
+*.swiftmodule
+__pycache__/
+*.pyc
