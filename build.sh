@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 NAME="MacInspect"
-VERSION="1.2.5"
+VERSION="1.28"
 DIST="$(pwd)/dist"
 SDK="$(xcrun --show-sdk-path)"
 WORK="$(mktemp -d /tmp/macinspect_build.XXXXXX)"

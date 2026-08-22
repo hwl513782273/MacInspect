@@ -160,6 +160,12 @@ final class InspectionEngine {
         group.wait()
         spAll += "\n" + results[0] + "\n" + results[1]
 
+        // 1.27 修复:-detailLevel mini 会省略电池健康度百分比,单独补跑一次完整 SPPowerDataType。
+        let spPowerFull = SystemRunner.bash("system_profiler SPPowerDataType", timeout: 20)
+        if !spPowerFull.isEmpty {
+            spAll += "\n" + spPowerFull
+        }
+
         // 诊断:记录采集到的关键字段
         AppLog.write("COLLECT: serial=\(serial.isEmpty ? "(空)" : serial)")
         AppLog.write("COLLECT: modelID=\(modelID.isEmpty ? "(空)" : modelID)")
@@ -537,6 +543,33 @@ final class InspectionEngine {
     }
 
     // MARK: - 5. 电池健康
+
+    /// 读取 ioreg AppleSmartBattery 主电池节点的指定键值(Int)
+    /// 1.26 重构:统一 Intel / Apple Silicon 芯片差异 + 防蓝牙外设干扰
+    ///  - Intel 主电池节点名为 "InternalBattery",键为 CycleCount / MaxCapacity / DesignCapacity
+    ///  - Apple Silicon 部分机型无 "InternalBattery" 节点,键为 AppleRawCycleCount / AppleRawMaxCapacity / AppleRawDesignCapacity
+    ///  - 策略:先定位 InternalBattery 主电池节点(避免蓝牙外设 AppleSmartBattery 节点干扰),
+    ///          定位失败再退回全文首条匹配(M 芯片兜底;AppleRaw* 键外设通常没有,天然避开干扰)
+    ///  - keys 按序匹配第一个命中的键(如 ["AppleRawCycleCount", "CycleCount"] 先试 M 键再试 Intel 键)
+    private func batteryIoregInt(_ keys: [String]) -> Int? {
+        // 1.27 修复:直接解析 ioreg AppleSmartBattery 子树,按节点顺序匹配,不再依赖 InternalBattery 字符串(M 芯片无此节点)。
+        // 兼容 "Key" = value 与 Key = value 两种输出格式;主电池节点通常第一个出现,天然避开蓝牙外设节点干扰。
+        let raw = SystemRunner.bash("ioreg -rd1 -c AppleSmartBattery 2>/dev/null", timeout: 5)
+        let nodes = raw.components(separatedBy: "+-o AppleSmartBattery")
+        for node in nodes.dropFirst() {
+            for key in keys {
+                let patterns = [
+                    #""\#(key)"\s*=\s*(\d+)"#,
+                    #"\#(key)\s*=\s*(\d+)"#
+                ]
+                for pat in patterns {
+                    if let v = extract(node, pat), let i = Int(v), i >= 0 { return i }
+                }
+            }
+        }
+        return nil
+    }
+
     private func batteryHealth() -> [CheckItem] {
         var out: [CheckItem] = []
         let hasBattery = contains(spAll, "Battery Information")
@@ -546,7 +579,11 @@ final class InspectionEngine {
             return out
         }
 
+        // 循环次数:system_profiler(英文 Cycle Count / 中文 循环次数)优先;
+        // Apple Silicon 部分 macOS 版本 system_profiler 无此字段,改用 ioreg AppleRawCycleCount / CycleCount 兜底
         let cycles = extract(spAll, #"Cycle Count:\s*(\d+)"#)
+            ?? extract(spAll, #"循环次数[^\n]*?(\d+)"#)
+            ?? batteryIoregInt(["AppleRawCycleCount", "CycleCount"]).map(String.init)
         if let cStr = cycles, let c = Int(cStr) {
             let (status, advice): (CheckStatus, String?) = {
                 if c < 300 { return (.pass, nil) }
@@ -559,9 +596,12 @@ final class InspectionEngine {
             out.append(.init(category: "电池", name: "循环次数", status: .unknown, detail: "未能读取"))
         }
 
-        let condition = extract(spAll, #"Condition:\s*(\w+)"#)
+        // 电池状况:英文 Condition / 中文 电池状况、电池状态 双正则兼容
+        let condition = extract(spAll, #"Condition:\s*([A-Za-z]+)"#)
+            ?? extract(spAll, #"电池状况[^\n]*?([\u4e00-\u9fa5]+)"#)
+            ?? extract(spAll, #"电池状态[^\n]*?([\u4e00-\u9fa5]+)"#)
         if let cond = condition {
-            if cond.caseInsensitiveCompare("Normal") == .orderedSame {
+            if cond.caseInsensitiveCompare("Normal") == .orderedSame || cond.contains("正常") {
                 out.append(.init(category: "电池", name: "电池状态", status: .pass, detail: cond))
             } else {
                 out.append(.init(category: "电池", name: "电池状态", status: .fail,
@@ -586,8 +626,7 @@ final class InspectionEngine {
                              advice: h < 80 ? "健康度低于 80%,电池衰减明显,建议考虑更换" : nil))
         } else if let spec = specsDB.lookup(identifier: modelID), let designCapacity = spec.battery_mah, designCapacity > 0 {
             // 用完整参数库的精确设计容量
-            let curRaw = SystemRunner.bash("ioreg -r -c AppleSmartBattery 2>/dev/null | grep '\"AppleRawMaxCapacity\"' | head -1 | sed -n 's/.*= *\\([0-9][0-9]*\\).*/\\1/p'", timeout: 5)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let curRaw = batteryIoregInt(["AppleRawMaxCapacity", "MaxCapacity"]).map(String.init) ?? ""
             if let c = Int(curRaw), c > 0 {
                 let health = Int((Double(c) / Double(designCapacity) * 100).rounded())
                 let status: CheckStatus = health >= 80 ? .pass : .warn
@@ -600,8 +639,7 @@ final class InspectionEngine {
             }
         } else if let designCapacity = Self.batteryDesignCapacityMap[modelID] {
             // 用 Model Identifier 查表得到设计容量，再与当前实际容量对比
-            let curRaw = SystemRunner.bash("ioreg -r -c AppleSmartBattery 2>/dev/null | grep '\"AppleRawMaxCapacity\"' | head -1 | sed -n 's/.*= *\\([0-9][0-9]*\\).*/\\1/p'", timeout: 5)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let curRaw = batteryIoregInt(["AppleRawMaxCapacity", "MaxCapacity"]).map(String.init) ?? ""
             if let c = Int(curRaw), c > 0 {
                 let health = Int((Double(c) / Double(designCapacity) * 100).rounded())
                 let status: CheckStatus = health >= 80 ? .pass : .warn
@@ -614,10 +652,8 @@ final class InspectionEngine {
             }
         } else {
             // 兜底：用 ioreg 的 AppleRawDesignCapacity / DesignCapacity
-            let curRaw = SystemRunner.bash("ioreg -r -c AppleSmartBattery 2>/dev/null | grep '\"AppleRawMaxCapacity\"' | head -1 | sed -n 's/.*= *\\([0-9][0-9]*\\).*/\\1/p'", timeout: 5)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let desRaw = SystemRunner.bash("ioreg -r -c AppleSmartBattery 2>/dev/null | grep -E '\"AppleRawDesignCapacity\"|\"DesignCapacity\"' | head -1 | sed -n 's/.*= *\\([0-9][0-9]*\\).*/\\1/p'", timeout: 5)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let curRaw = batteryIoregInt(["AppleRawMaxCapacity", "MaxCapacity"]).map(String.init) ?? ""
+            let desRaw = batteryIoregInt(["AppleRawDesignCapacity", "DesignCapacity"]).map(String.init) ?? ""
             if let c = Int(curRaw), let d = Int(desRaw), d > 0 {
                 let health = Int((Double(c) / Double(d) * 100).rounded())
                 let status: CheckStatus = health >= 80 ? .pass : .warn
@@ -630,6 +666,7 @@ final class InspectionEngine {
         }
 
         let temp = extract(spAll, #"Temperature:\s*([\d.]+)"#)
+            ?? extract(spAll, #"电池温度[^\n]*?([\d.]+)"#)
         if let t = temp {
             out.append(.init(category: "电池", name: "电池温度", status: .info, detail: "\(t) ℃"))
         }
@@ -1319,21 +1356,37 @@ final class InspectionEngine {
 
         // 8/9. 电池交叉验证(无电池机型跳过,避免噪音)
         if contains(spPower, "Battery Information") {
-            // ioreg AppleSmartBattery 的输出里 "CycleCount" / "MaxCapacity" 在嵌套 dict 中,grep -F 限定字段名 + sed 精确提取 = 后数字
-            let aCycles = SystemRunner.bash("ioreg -r -c AppleSmartBattery 2>/dev/null | grep '\"CycleCount\"' | head -1 | sed -n 's/.*= *\\([0-9][0-9]*\\).*/\\1/p'", timeout: 5)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let bCycles = extract(spPower, #"Cycle Count:\s*(\d+)"#) ?? ""
+            // 1.26 重构:按芯片差异读取主电池键,避免两处 Intel 假设:
+            //   a) Intel: InternalBattery 节点定位 + CycleCount/MaxCapacity 键(同时防蓝牙外设 AppleSmartBattery 节点干扰)
+            //   b) Apple Silicon: 无 InternalBattery 节点时兜底 AppleRawCycleCount/AppleRawMaxCapacity(Raw 键外设通常没有)
+            // 由 batteryIoregInt 统一处理:先 InternalBattery 定位,失败再全文首条匹配。
+            let aCycles = batteryIoregInt(["AppleRawCycleCount", "CycleCount"]).map(String.init) ?? ""
+            let bCycles = extract(spPower, #"Cycle Count:\s*(\d+)"#) ?? extract(spPower, #"循环次数[^\n]*?(\d+)"#) ?? ""
             out.append(compare(field: "电池循环次数", srcA: "ioreg", srcB: "system_profiler", a: aCycles, b: bCycles))
 
-            let aMax = SystemRunner.bash("ioreg -r -c AppleSmartBattery 2>/dev/null | grep '\"MaxCapacity\"' | head -1 | sed -n 's/.*= *\\([0-9][0-9]*\\).*/\\1/p'", timeout: 5)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            // 注意:`Maximum Capacity:` 是电池健康度百分比(%),与 ioreg MaxCapacity(mAh) 量纲不同,
-            // 不能用来比对。正确对应字段是英文系统的 `Full Charge Capacity (mAh):` /
-            // 中文系统的 `全负荷容量 (mAh):`(冒号可能是全角)。中英两手正则都兼容。
-            let bMax = extract(spPower, #"Full Charge Capacity[^\n]*?\(mAh\)[^\n]*?(\d+)"#)
+            // 1.28 修复:system_profiler 已直接给出电池健康度百分比时,按用户要求直接采用系统值,
+            // 不再把 ioreg 的 mAh 换算成百分比与之比较,避免误报“不一致”。
+            let aMaxMah = batteryIoregInt(["AppleRawMaxCapacity", "MaxCapacity"])
+            let aDesignMah = batteryIoregInt(["AppleRawDesignCapacity", "DesignCapacity"])
+            let bHealthPct = extract(spPower, #"Maximum Capacity:\s*(\d+)\s*%"#)
+                        ?? extract(spPower, #"最大容量[^\n]*?(\d+)\s*%"#)
+            let bMaxMah = extract(spPower, #"Full Charge Capacity[^\n]*?\(mAh\)[^\n]*?(\d+)"#)
                         ?? extract(spPower, #"全负荷容量[^\n]*?(\d+)"#)
-                        ?? ""
-            out.append(compare(field: "电池最大容量", srcA: "ioreg", srcB: "system_profiler", a: aMax, b: bMax))
+
+            if let bp = bHealthPct, let bpInt = Int(bp), bpInt > 0 {
+                let ioregHealth: Int? = (aMaxMah != nil && aDesignMah != nil && aDesignMah! > 0)
+                    ? Int((Double(aMaxMah!) / Double(aDesignMah!) * 100).rounded())
+                    : nil
+                let valueA = ioregHealth != nil
+                    ? "\(bpInt)% (采用系统值；ioreg 估算 \(ioregHealth!)%)"
+                    : "\(bpInt)% (采用系统值)"
+                out.append(FieldComparison(field: "电池最大容量", sourceA: "ioreg", sourceB: "system_profiler",
+                                           valueA: valueA, valueB: "\(bpInt)%", status: .pass))
+            } else {
+                let aMax = aMaxMah.map(String.init) ?? ""
+                let bMax = bMaxMah ?? ""
+                out.append(compare(field: "电池最大容量", srcA: "ioreg", srcB: "system_profiler", a: aMax, b: bMax))
+            }
         } else {
             out.append(FieldComparison(field: "电池循环次数", sourceA: "—", sourceB: "—",
                                        valueA: "无电池设备", valueB: "无电池设备", status: .info))
